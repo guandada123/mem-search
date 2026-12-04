@@ -100,6 +100,19 @@ def build_match(query_text: str) -> str:
     return " AND ".join(parts)
 
 
+def kind_filter(kind: str | None, include_archive: bool) -> tuple[str, list[object]]:
+    """query 的来源过滤规则（单一真源，self-test 直接覆盖）。
+
+    2026-12-04：archive 类（马厩成果档案）默认不参与查询 —— 接入后 6000+ 片段，
+    若默认参与会挤占日常「止损/仓位」类检索。要看归档须显式 --kind archive。
+    """
+    if kind:
+        return " AND d.kind = ?", [kind]
+    if include_archive:
+        return "", []
+    return " AND d.kind != 'archive'", []
+
+
 def build_match_any(terms: list[str]) -> str:
     """词间 OR（查重用：命中任意种子即入选候选）。"""
     parts = []
@@ -431,14 +444,9 @@ def cmd_query(args: argparse.Namespace) -> int:
         WHERE chunks_fts MATCH ?
     """
     params: list[object] = [match]
-    if args.kind:
-        sql += " AND d.kind = ?"
-        params.append(args.kind)
-    elif not getattr(args, "include_archive", False):
-        # 默认不返回 archive 类：2026-12-04 接入马厩成果档案后，若默认参与，
-        # 日常「止损/仓位」类查询会被历史档案正文挤占（61 篇 / 6000+ 片段）。
-        # 要看归档须显式 --kind archive，或 --include-archive 混查。
-        sql += " AND d.kind != 'archive'"
+    frag, extra = kind_filter(args.kind, getattr(args, "include_archive", False))
+    sql += frag
+    params.extend(extra)
     if args.path_like:
         sql += " AND d.path LIKE ?"
         params.append(f"%{args.path_like}%")
@@ -638,7 +646,37 @@ def cmd_self_test(args: argparse.Namespace) -> int:
     check("任务号形态可清洗", build_match("T-INS-abc123") == '"t ins abc123"', build_match("T-INS-abc123"))
     check("无命中返回空", hit("不存在的词") == [], str(hit("不存在的词")))
 
-    conn.execute("DELETE FROM docs WHERE id=?", (doc_id,))
+    # ---- 回归（2026-12-04）：archive 类默认不参与查询，须显式 --kind archive ----
+    a_doc = conn.execute(
+        "INSERT INTO docs(path, kind, mtime, size) VALUES ('/x/arch.md','archive',?,-1)", (time.time(),)
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO chunks(doc_id, lineno, text, seg) VALUES (?,?,?,?)",
+        (a_doc, 1, "归档专属词 塔奇拉", seg("归档专属词 塔奇拉")),
+    )
+    conn.commit()
+
+    def q_hit(q: str, kind: str | None = None, inc: bool = False) -> list[int]:
+        frag, params = kind_filter(kind, inc)
+        rows = conn.execute(
+            "SELECT c.lineno FROM chunks_fts"
+            " JOIN chunks c ON c.id=chunks_fts.rowid"
+            " JOIN docs d ON d.id=c.doc_id"
+            " WHERE chunks_fts MATCH ?" + frag,
+            [build_match(q), *params],
+        ).fetchall()
+        return sorted(r[0] for r in rows)
+
+    check("kind 规则·默认排除 archive",
+          kind_filter(None, False) == (" AND d.kind != 'archive'", []), str(kind_filter(None, False)))
+    check("kind 规则·显式 archive", kind_filter("archive", False) == (" AND d.kind = ?", ["archive"]),
+          str(kind_filter("archive", False)))
+    check("kind 规则·include 不过滤", kind_filter(None, True) == ("", []), str(kind_filter(None, True)))
+    check("archive 默认查不到", q_hit("塔奇拉") == [], str(q_hit("塔奇拉")))
+    check("archive 显式可查到", q_hit("塔奇拉", "archive") == [1], str(q_hit("塔奇拉", "archive")))
+    check("archive include 可见", q_hit("塔奇拉", None, True) == [1], str(q_hit("塔奇拉", None, True)))
+
+    conn.execute("DELETE FROM docs WHERE id IN (?,?)", (doc_id, a_doc))
     conn.commit()
     left = conn.execute("SELECT count(*) FROM chunks").fetchone()[0]
     check("删文档级联清片段", left == 0, f"残留 {left}")
