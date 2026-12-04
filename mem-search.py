@@ -16,6 +16,7 @@
 能力（每条均有 self-test 或 verify 覆盖）：
     index     增量索引；--full 全量重建。扫描目录整体不可见时**保留旧索引并告警**
     query     正文检索；多词为行内共现 AND；查询前自动增量刷新
+              （archive=马厩成果档案默认不参与，须 --kind archive 或 --include-archive）
     similar   写新经验前查重；文本相似度 + 稀有种子覆盖双口径
     stats     索引规模与最新覆盖
     self-test 自检（分词/截断/掉线保护/查重端到端）
@@ -55,17 +56,25 @@ SKILL_PATH = Path.home() / ".workbuddy" / "skills" / "mem-search" / "SKILL.md"
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_LINE_CHARS = 2000  # 超长行按此切片（切片而非丢弃，避免漏检长行尾部）
 
-# 白名单扫描根（相对 $HOME）。只收「经验/规则/记忆」，不收 docs/output 噪音。
+# 白名单扫描根（相对 $HOME）。收「经验/规则/记忆/归档成果档案」，不收 docs/output 噪音。
 SCAN_ROOTS: list[tuple[str, str]] = [
     ("WorkBuddy/*/.learnings", "learnings"),
     ("WorkBuddy/*/.workbuddy/memory", "memory"),
+    # 2026-12-04 增：马厩收尾的「对话成果档案」（含同目录 audits/等资料）。
+    # 三条缺一不可，实测单条只覆盖 26 份（漏 Claw 内嵌归档 6 份 + _workspaces 1 份）。
+    ("WorkBuddy/*/archive/*-conversation", "archive"),
+    ("WorkBuddy/*/.workbuddy/archive/*-conversation", "archive"),
+    ("WorkBuddy/_workspaces/*/archive/*-conversation", "archive"),
 ]
 USER_MEMORY_FILES = ("MEMORY.md", "SOUL.md", "USER.md", "IDENTITY.md", "EVIDENCE.md", "RESTORE.md")
 SKIP_DIR_PARTS = {
-    ".git", "node_modules", "__pycache__", ".venv", "venv", ".backups",
+    ".git", "node_modules", "__pycache__", ".venv", "venv", ".backups", "backups",
 }
 # .backups = 旧快照目录。2026-11-23 实测它与正文同内容，进索引会让同一结论出现两份
 # （如 2026-08-02.md 与其 .backups/pre-delete-* 副本同命中）。排除后正文仍可命中，不丢信息。
+# backups（无点）= archive/<日期>-conversation/backups/。2026-12-04 实测：
+#   只加 SCAN_ROOTS 会把 backups/马厩归档总册.before.md 等备份收进来（80 篇），
+#   补上本条后 61 篇、备份命中归零。原有 ".backups" 带点，与实际目录名不匹配，等于没生效。
 
 CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 TOKEN_RE = re.compile(rf"[{CJK}]|[A-Za-z0-9_]+")
@@ -425,6 +434,11 @@ def cmd_query(args: argparse.Namespace) -> int:
     if args.kind:
         sql += " AND d.kind = ?"
         params.append(args.kind)
+    elif not getattr(args, "include_archive", False):
+        # 默认不返回 archive 类：2026-12-04 接入马厩成果档案后，若默认参与，
+        # 日常「止损/仓位」类查询会被历史档案正文挤占（61 篇 / 6000+ 片段）。
+        # 要看归档须显式 --kind archive，或 --include-archive 混查。
+        sql += " AND d.kind != 'archive'"
     if args.path_like:
         sql += " AND d.path LIKE ?"
         params.append(f"%{args.path_like}%")
@@ -1077,7 +1091,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_query = sub.add_parser("query", help="检索")
     p_query.add_argument("words", nargs="+", help="查询词，空格分隔表示 AND")
     p_query.add_argument("--limit", type=int, default=10)
-    p_query.add_argument("--kind", choices=["learnings", "memory", "user-memory"], default=None)
+    p_query.add_argument("--kind", choices=["learnings", "memory", "user-memory", "archive"], default=None,
+                         help="按来源收窄；archive = 马厩成果档案（默认不参与无 --kind 的查询）")
+    p_query.add_argument("--include-archive", dest="include_archive", action="store_true",
+                         help="未指定 --kind 时也一并返回 archive 类")
     p_query.add_argument("--path-like", dest="path_like", default=None, help="按路径子串过滤")
     p_query.add_argument("--width", type=int, default=200, help="摘要宽度")
     p_query.add_argument("--json", action="store_true")
