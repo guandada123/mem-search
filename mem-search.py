@@ -65,6 +65,10 @@ SCAN_ROOTS: list[tuple[str, str]] = [
     ("WorkBuddy/*/archive/*-conversation", "archive"),
     ("WorkBuddy/*/.workbuddy/archive/*-conversation", "archive"),
     ("WorkBuddy/_workspaces/*/archive/*-conversation", "archive"),
+    # 2026-12-06 增：11-20 工作区清理时被打包进 tgz 的 29 份档案，已提取回此处。
+    # 这是「本机已有但被压缩」的资产，不是云端独有的新内容——解锁它们比从云端导 64 份便宜得多。
+    # 精确写死目录名：同级的 `_重复副本暂存-*` 是与活目录 md5 相同的副本，不得索引（否则同一结论两份）。
+    ("WorkBuddy/_archive/会话档案补录", "archive"),
 ]
 USER_MEMORY_FILES = ("MEMORY.md", "SOUL.md", "USER.md", "IDENTITY.md", "EVIDENCE.md", "RESTORE.md")
 SKIP_DIR_PARTS = {
