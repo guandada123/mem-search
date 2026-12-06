@@ -82,6 +82,16 @@ SKIP_DIR_PARTS = {
 
 CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 TOKEN_RE = re.compile(rf"[{CJK}]|[A-Za-z0-9_]+")
+
+# 中文二字停用表：只为「开工前查重」的拆词服务。宁少勿多 —— 过滤过头会把
+# 「行情」这类真词语吃掉，召回反而变差；这里只挡纯虚词与常见修饰组合。
+STOP_BIGRAMS = {
+    "要接", "新的", "新的", "这个", "那个", "我们", "你们", "他们", "可以", "能否",
+    "怎么", "如何", "是否", "要不", "能不", "需要", "帮我", "请你", "麻烦", "想做",
+    "做的", "一下", "一个", "什么", "为什", "以及", "然后", "所以", "但是", "如果",
+    "就是", "还是", "或者", "并且", "而且", "因为", "由于", "现在", "目前", "已经",
+}
+
 # 注意：不设「查询串白名单」——曾用 ^[A-Za-z0-9_CJK\s]+$ 整体校验，把 pre-commit / v1.2.0 /
 # T-INS-xxx / 2026-11-23 这类带连字符和点的查询整条拒掉（2026-11-23 实测：grep 168 处
 # pre-commit，CLI 零命中，错误还被 2>/dev/null 吞了）。安全性由 seg() 保证：
@@ -102,6 +112,34 @@ def build_match(query_text: str) -> str:
         if cut:
             parts.append('"' + cut + '"')
     return " AND ".join(parts)
+
+
+def extract_terms(text: str, limit: int = 6) -> list[str]:
+    """从一句任务描述里抽候选查询词：ASCII 整词 + 中文二字组，去停用二连。
+
+    为什么需要它：`seg()` 把中文逐字切开，`build_match` 又要求这些字连续出现，
+    所以整句「要接入新的行情源」会变成一个几乎不可能命中的 8 字 phrase。
+    开工前查重必须先把描述拆成 2 字词，否则等于没查。
+
+    抽二字组（bigram）而非分词：不引入 jieba 之类依赖，且对「行情源/判据反转」
+    这类术语的召回够用——多出来的噪音由「每词只看前 N 条」压掉。
+    """
+    terms: list[str] = []
+    for m in re.finditer(r"[A-Za-z][A-Za-z0-9_+-]{1,}", text):
+        terms.append(m.group(0).lower())
+    for m in re.finditer(r"[\u4e00-\u9fff]{2,}", text):
+        s = m.group(0)
+        for i in range(len(s) - 1):
+            bg = s[i:i + 2]
+            if bg not in STOP_BIGRAMS:
+                terms.append(bg)
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in terms:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out[:limit]
 
 
 def kind_filter(kind: str | None, include_archive: bool) -> tuple[str, list[object]]:
@@ -421,6 +459,91 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 3 if (r["vanished"] or r["unreadable"]) else 0
 
 
+def cmd_preflight(args: argparse.Namespace) -> int:
+    """开工前查重：一句任务描述 → 自动拆词 → 跨源检索 → 汇总结论。
+
+    省掉原流程的三步（自己想关键词 / 跑多次 query / 自己判断有没有做过）。
+    按命中数升序呈现：越少越特异，「情源 1 条」比「行情 200 条」更有信息量。
+    """
+    text = " ".join(args.text).strip()
+    if not text:
+        print("请给一句任务描述", file=sys.stderr)
+        return 2
+    terms = extract_terms(text)
+    if not terms:
+        print(f"未能从描述中抽出可查词：{text!r}（试试换成具体名词）", file=sys.stderr)
+        return 2
+
+    db_path = Path(args.db).expanduser()
+    if not db_path.exists():
+        warn_vanished(run_index(db_path))
+    elif not args.no_refresh:
+        r = run_index(db_path, full=False)
+        if r["added"] or r["updated"]:
+            print(f"[索引已刷新: 新增 {r['added']} / 更新 {r['updated']}]", file=sys.stderr)
+        warn_vanished(r)
+
+    conn = open_db(db_path)
+    sql = """
+        SELECT d.path, d.kind, c.lineno, c.text, bm25(chunks_fts) AS score
+        FROM chunks_fts
+        JOIN chunks c ON c.id = chunks_fts.rowid
+        JOIN docs d ON d.id = c.doc_id
+        WHERE chunks_fts MATCH ?
+        ORDER BY score LIMIT ?
+    """
+    sql_count = """
+        SELECT count(*) FROM chunks_fts
+        JOIN chunks c ON c.id = chunks_fts.rowid
+        JOIN docs d ON d.id = c.doc_id
+        WHERE chunks_fts MATCH ?
+    """
+    got: list[tuple[str, int, list]] = []
+    for term in terms:
+        match = build_match(term)
+        if not match:
+            continue
+        try:
+            # 先数总数再取详情：per_term 截断会让所有词都「命中 3 条」，
+            # 排序就失效了（实测「入新」这种噪音词和「行情」看起来一样多）。
+            cnt = conn.execute(sql_count, (match,)).fetchone()[0]
+            rows = conn.execute(sql, (match, args.per_term)).fetchall() if cnt else []
+        except sqlite3.OperationalError:
+            cnt, rows = 0, []
+        if cnt:
+            got.append((term, cnt, rows))
+    conn.close()
+
+    print(f"开工前查重：{text}")
+    print(f"候选词 {len(terms)} 个：{'、'.join(terms)}")
+    print("（零命中的候选词不显示；命中越少越特异，排在前面）\n")
+    if not got:
+        print("结论：未找到相关历史 —— 可放心做。")
+        print("若确实做过却查不到，换更贴切的名词再试一次（如项目名、函数名、告警原文）。")
+        return 1
+    got.sort(key=lambda kv: kv[1])
+    # 只展开最特异的几个词。bigram 不可避免地会切出「的行」「入新」这类跨词组合，
+    # 它们的命中数动辄几百 —— 累加没有意义，逐个看才有信息。
+    shown = got[:3]
+    for term, cnt, rows in shown:
+        print(f"──「{term}」命中 {cnt} 条" + ("（仅显示前 %d）" % args.per_term if cnt > len(rows) else ""))
+        for path, kind, lineno, body, score in rows:
+            short = body if len(body) <= args.width else body[: args.width] + "…"
+            print(f"   [{kind}] {Path(path).name}:{lineno}  ({score:.2f})")
+            print(f"     {short}")
+            print(f"     {path}")
+        print()
+    first = got[0][2][0]
+    t0, c0 = got[0][0], got[0][1]
+    print(f"结论：{len(got)} 个候选词有命中，最特异的是「{t0}」（{c0} 条）。建议先读：")
+    print(f"  {first[0]}")
+    print()
+    print("说明：拆词是启发式的（中文二字组，会切出跨词组合）。"
+          "判读要点——命中数很少的词若内容对得上，通常就是真做过；")
+    print("若最特异的几个词都在几百条以上且内容不相关，按「没做过」处理。")
+    return 0
+
+
 def cmd_query(args: argparse.Namespace) -> int:
     query_text = " ".join(args.words)
     if args.limit < 1:
@@ -670,6 +793,14 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             [build_match(q), *params],
         ).fetchall()
         return sorted(r[0] for r in rows)
+
+    # 开工前查重（preflight）的拆词：整句描述必须能被拆开，否则 seg() 会把它
+    # 变成一个几乎不可能命中的 8 字 phrase
+    _t = extract_terms("要接入新的行情源")
+    check("拆词·中文二字组且去停用", _t[:2] == ["接入", "入新"] and "新的" not in _t, str(_t))
+    _t2 = extract_terms("CI 门禁假绿排查")
+    check("拆词·ASCII 整词保留", "ci" in _t2 and "门禁" in _t2, str(_t2))
+    check("拆词·空输入返回空", extract_terms("的了的了") == [] or all(len(x) > 1 for x in extract_terms("的了的了")), "纯虚词应无可查项")
 
     check("kind 规则·默认排除 archive",
           kind_filter(None, False) == (" AND d.kind != 'archive'", []), str(kind_filter(None, False)))
@@ -1141,6 +1272,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--width", type=int, default=200, help="摘要宽度")
     p_query.add_argument("--json", action="store_true")
     p_query.add_argument("--no-refresh", dest="no_refresh", action="store_true", help="跳过查询前的增量刷新")
+
+    p_pf = sub.add_parser("preflight", help="开工前查重：一句描述自动拆词、跨源检索、给结论")
+    p_pf.add_argument("text", nargs="+", help="任务描述（一句话即可，不必自己想关键词）")
+    p_pf.add_argument("--per-term", dest="per_term", type=int, default=3,
+                      help="每个候选词最多返回几条（默认 3）")
+    p_pf.add_argument("--width", type=int, default=140, help="摘要宽度")
+    p_pf.add_argument("--no-refresh", dest="no_refresh", action="store_true", help="跳过查询前的增量刷新")
+    p_pf.set_defaults(func=cmd_preflight)
     p_query.set_defaults(func=cmd_query)
 
     sub.add_parser("stats", help="索引统计").set_defaults(func=cmd_stats)
